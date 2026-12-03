@@ -6,15 +6,19 @@ import time
 import random
 import math
 import chess
+import chess.pgn
 import threading
+import zipfile
+import io
+import sys
 
+# Define base directories and file paths first
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PACK_DIR = os.path.join(BASE_DIR, "chess.com-boards-and-pieces-2.x")
 MEMORY_FILE = os.path.join(BASE_DIR, "ai_memory.json")
 NN_FILE = os.path.join(BASE_DIR, "neural_weights.json")
 
 def load_memory():
-    import chess.pgn
     if os.path.exists(MEMORY_FILE):
         try:
             with open(MEMORY_FILE, "r", encoding="utf-8") as f:
@@ -24,10 +28,12 @@ def load_memory():
                         data = {"positions": data, "moves": {}}
                     if "moves" not in data:
                         data["moves"] = {}
+                    if "zips_imported" not in data:
+                        data["zips_imported"] = False
                     return data
         except Exception:
             pass
-    return {"positions": {}, "moves": {}}
+    return {"positions": {}, "moves": {}, "zips_imported": False}
 
 def save_memory(memory):
     with open(MEMORY_FILE, "w", encoding="utf-8") as f:
@@ -35,30 +41,53 @@ def save_memory(memory):
 
 AI_MEMORY = load_memory()
 
-def import_grandmaster_games(filename="gm_games.pgn", max_games=200):
+def import_all_zip_games(folder_path="game_zips"):
     global AI_MEMORY
-    if not os.path.exists(filename):
-        print(f"[Import] Warning: '{filename}' not found in folder.")
+    
+    # Check if ZIPs were already imported in a previous run to skip permanently
+    if AI_MEMORY.get("zips_imported", False):
+        print("[Import] ZIP games already imported previously. Skipping import to launch instantly.")
         return
-    count = 0
-    with open(filename, "r", encoding="utf-8") as pgn_file:
-        while count < max_games:
-            game = chess.pgn.read_game(pgn_file)
-            if game is None:
-                break
-            board = game.board()
-            for move in game.mainline_moves():
-                pos_key = " ".join(board.fen().split()[:4])
-                move_key = f"{pos_key}|{move.uci()}"
-                # Give a high weight bonus to grandmaster moves
-                AI_MEMORY["moves"][move_key] = AI_MEMORY["moves"].get(move_key, 0) + 5
-                board.push(move)
-            count += 1
-    save_memory(AI_MEMORY)
-    print(f"[Import] Successfully loaded {count} grandmaster games into memory!")
 
-# Run the grandmaster import automatically on startup
-import_grandmaster_games("gm_games.pgn", max_games=200)
+    full_folder_path = os.path.join(BASE_DIR, folder_path)
+    if not os.path.exists(full_folder_path):
+        print(f"[Import] Warning: Folder '{folder_path}' not found. Skipping ZIP import.")
+        return
+
+    total_imported = 0
+    print("[Import] Processing all games from ZIP archives (this may take a moment for millions of games)...")
+    
+    for filename in os.listdir(full_folder_path):
+        if filename.endswith(".zip"):
+            zip_path = os.path.join(full_folder_path, filename)
+            try:
+                with zipfile.ZipFile(zip_path, 'r') as z:
+                    for file_in_zip in z.namelist():
+                        if file_in_zip.endswith(".pgn"):
+                            print(f"[Import] Reading {file_in_zip} from {filename}...")
+                            with z.open(file_in_zip) as pgn_file:
+                                text_stream = io.TextIOWrapper(pgn_file, encoding='utf-8', errors='ignore')
+                                while True:
+                                    game = chess.pgn.read_game(text_stream)
+                                    if game is None:
+                                        break
+                                    board = game.board()
+                                    for move in game.mainline_moves():
+                                        pos_key = " ".join(board.fen().split()[:4])
+                                        move_key = f"{pos_key}|{move.uci()}"
+                                        AI_MEMORY["moves"][move_key] = AI_MEMORY["moves"].get(move_key, 0) + 5
+                                        board.push(move)
+                                    total_imported += 1
+            except Exception as e:
+                print(f"[Import Error] Could not read {filename}: {e}")
+
+    # Mark as imported so future launches skip this step entirely
+    AI_MEMORY["zips_imported"] = True
+    save_memory(AI_MEMORY)
+    print(f"[Import] Successfully loaded {total_imported} games from all ZIP archives and saved to memory!")
+
+# Run the ZIP import automatically on startup (will skip if already done)
+import_all_zip_games("game_zips")
 
 OPENING_BOOK = {
     "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -": ["c7c5", "e7e5", "e7e6", "c7c6"],
@@ -84,19 +113,20 @@ PIECE_INDEX = {
 }
 
 class ChessNeuralNet:
-    def __init__(self, hidden_size=48):
+    def __init__(self, hidden_size=96):
         self.hidden_size = hidden_size
         self.games_trained = 0
         if os.path.exists(NN_FILE):
             try:
                 with open(NN_FILE, "r") as f:
                     d = json.load(f)
-                self.w1 = d["w1"]
-                self.b1 = d["b1"]
-                self.w2 = d["w2"]
-                self.b2 = d["b2"]
-                self.games_trained = d.get("games_trained", 0)
-                return
+                if len(d.get("w1", [])) == 768 and len(d.get("b1", [])) == hidden_size:
+                    self.w1 = d["w1"]
+                    self.b1 = d["b1"]
+                    self.w2 = d["w2"]
+                    self.b2 = d["b2"]
+                    self.games_trained = d.get("games_trained", 0)
+                    return
             except Exception:
                 pass
         rng = random.Random(42)
@@ -327,7 +357,7 @@ def quiescence(board, alpha, beta, maximizing_player, q_depth=0):
         return beta
 
 def minimax(board, depth, alpha, beta, maximizing_player, start_time, time_limit, allow_null=True):
-    if time.time() - start_time > time_limit:
+    if time_limit > 0 and (time.time() - start_time > time_limit):
         raise TimeoutError()
 
     state_key = (get_board_key(board), depth, maximizing_player)
@@ -374,7 +404,7 @@ def minimax(board, depth, alpha, beta, maximizing_player, start_time, time_limit
         TRANSPOSITION_TABLE[state_key] = min_eval
         return min_eval
 
-def get_best_move(board, time_limit=2.5, max_depth=12):
+def get_best_move(board, time_limit=10, max_depth=25):
     pos_key = get_board_key(board)
 
     if pos_key in OPENING_BOOK:
@@ -396,15 +426,19 @@ def get_best_move(board, time_limit=2.5, max_depth=12):
     best_value = -float('inf') if maximizing else float('inf')
     saved_stack_len = len(board.move_stack)
 
-    target_depth = min(max_depth, getattr(app_instance, 'search_depth', 10)) if 'app_instance' in globals() and app_instance else max_depth
+    actual_max_depth = max_depth
+    actual_time_limit = time_limit
+    if 'app_instance' in globals() and app_instance:
+        actual_max_depth = getattr(app_instance, 'search_depth', max_depth)
+        actual_time_limit = getattr(app_instance, 'search_time', time_limit)
 
-    for depth in range(1, target_depth + 1):
+    for depth in range(1, actual_max_depth + 1):
         try:
             current_best = None
             for move in order_moves(board, legal_moves, best_move_hint=best_move):
                 move_bias = AI_MEMORY["moves"].get(f"{pos_key}|{move.uci()}", 0) * (1 if maximizing else -1)
                 board.push(move)
-                val = minimax(board, depth - 1, -float('inf'), float('inf'), not maximizing, start_time, time_limit) + move_bias
+                val = minimax(board, depth - 1, -float('inf'), float('inf'), not maximizing, start_time, actual_time_limit) + move_bias
                 board.pop()
                 
                 if maximizing:
@@ -431,6 +465,13 @@ class ChessGUI:
         self.root = root
         self.root.title("Chess.com Style Neural Chess AI")
         self.root.configure(bg="#161512")
+        self.root.geometry("600x700")
+        self.root.minsize(400, 500)
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self._resize_timer = None
+        self.root.bind("<Configure>", self.on_window_resize)
 
         self.is_fullscreen = False
         self.root.attributes("-fullscreen", False)
@@ -454,8 +495,8 @@ class ChessGUI:
         
         self.game_mode = "AI"
         self.player_color = random.choice([chess.WHITE, chess.BLACK])
-        self.search_depth = 6  # Default playable depth
-        self.search_time = 2.0
+        self.search_depth = 25
+        self.search_time = 10.0
         self.manual_elo_offset = 0
 
         self.available_piece_sets = ["alpha", "classic", "neo_wood", "3d_staunton", "bubblegum", "glass", "metal"]
@@ -502,7 +543,7 @@ class ChessGUI:
         tk.Button(controls, text="Elo +100", command=lambda: self.adjust_elo(100), bg="#266B36", fg="white", font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=8, pady=5, cursor="hand2").pack(side=tk.LEFT, padx=3)
         tk.Button(controls, text="Elo -100", command=lambda: self.adjust_elo(-100), bg="#8B2626", fg="white", font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=8, pady=5, cursor="hand2").pack(side=tk.LEFT, padx=3)
 
-        tk.Button(controls, text="Exit", command=self.root.destroy, bg="#a83232", fg="white", font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=5, cursor="hand2").pack(side=tk.RIGHT, padx=4)
+        tk.Button(controls, text="Exit", command=self.on_close, bg="#a83232", fg="white", font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=5, cursor="hand2").pack(side=tk.RIGHT, padx=4)
         
         self.status_label = tk.Label(controls, text=self.get_status_text("Your Turn"), bg="#262421", fg="#E0E0E0", font=("Segoe UI", 11, "bold"))
         self.status_label.pack(side=tk.TOP, pady=(4, 0))
@@ -525,6 +566,41 @@ class ChessGUI:
 
         if self.game_mode == "AI" and self.player_color == chess.BLACK:
             self.root.after(100, self.trigger_ai_move)
+
+    def on_close(self):
+        self.is_training = False
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        sys.exit(0)
+
+    def on_window_resize(self, event):
+        if event.widget == self.root:
+            if self._resize_timer:
+                self.root.after_cancel(self._resize_timer)
+            self._resize_timer = self.root.after(100, self.perform_resize)
+
+    def perform_resize(self):
+        win_width = self.root.winfo_width()
+        win_height = self.root.winfo_height()
+
+        available_size = min(win_width - 40, win_height - 120)
+        if available_size < 200:
+            available_size = 200
+
+        new_sq_size = max(30, (available_size - 80) // 8)
+        
+        if new_sq_size != self.sq_size:
+            self.sq_size = new_sq_size
+            self.margin = max(40, self.sq_size // 2)
+            self.piece_font_size = int(self.sq_size * 0.85)
+            
+            self.load_pack_assets()
+            
+            board_px = self.sq_size * 8 + self.margin * 2
+            self.canvas.config(width=board_px, height=board_px)
+            self.draw_board()
 
     def load_pack_assets(self):
         self.piece_images.clear()
@@ -567,14 +643,14 @@ class ChessGUI:
 
     def get_max_elo(self):
         base_elo = 800
-        max_depth_bonus = (12 - 3) * 90
+        max_depth_bonus = (26 - 3) * 70
         training_bonus = min(600, int(NEURAL_NET.games_trained / 15))
         memory_bonus = min(300, (len(AI_MEMORY["positions"]) + len(AI_MEMORY["moves"])) * 2)
         return base_elo + max_depth_bonus + training_bonus + memory_bonus
 
     def estimate_elo(self):
         base_elo = 800
-        depth_bonus = (self.search_depth - 3) * 90
+        depth_bonus = (self.search_depth - 3) * 70
         training_bonus = min(600, int(NEURAL_NET.games_trained / 15))
         memory_bonus = min(300, (len(AI_MEMORY["positions"]) + len(AI_MEMORY["moves"])) * 2)
         total = base_elo + depth_bonus + training_bonus + memory_bonus + self.manual_elo_offset
@@ -582,17 +658,17 @@ class ChessGUI:
 
     def adjust_elo(self, amount):
         self.manual_elo_offset += amount
-        min_offset = 400 - (800 + (2 - 3) * 90 + min(600, int(NEURAL_NET.games_trained / 15)) + min(300, (len(AI_MEMORY["positions"]) + len(AI_MEMORY["moves"])) * 2))
-        max_offset = self.get_max_elo() - (800 + (12 - 3) * 90 + min(600, int(NEURAL_NET.games_trained / 15)) + min(300, (len(AI_MEMORY["positions"]) + len(AI_MEMORY["moves"])) * 2))
+        min_offset = 400 - (800 + (2 - 3) * 70 + min(600, int(NEURAL_NET.games_trained / 15)) + min(300, (len(AI_MEMORY["positions"]) + len(AI_MEMORY["moves"])) * 2))
+        max_offset = self.get_max_elo() - (800 + (26 - 3) * 70 + min(600, int(NEURAL_NET.games_trained / 15)) + min(300, (len(AI_MEMORY["positions"]) + len(AI_MEMORY["moves"])) * 2))
         
         self.manual_elo_offset = max(min_offset, min(max_offset, self.manual_elo_offset))
-        self.search_depth = max(2, min(12, int(self.estimate_elo() // 150)))
+        self.search_depth = max(2, min(26, int(self.estimate_elo() // 150)))
         self.draw_board()
         self.status_label.config(text=self.get_status_text("Elo & Intelligence Updated"))
 
     def get_status_text(self, prefix):
-        lessons = len(AI_MEMORY["positions"]) + len(AI_MEMORY["moves"])
-        return f"{prefix} | Est. Elo: {self.estimate_elo()} (Depth: {self.search_depth}/12, Training: {NEURAL_NET.games_trained}, Memory: {lessons} lessons)"
+        time_str = "∞" if self.search_time <= 0 else f"{self.search_time}s"
+        return f"{prefix} | Est. Elo: {self.estimate_elo()} (Depth: {self.search_depth}/26, Time: {time_str}, Training: {NEURAL_NET.games_trained})"
 
     def toggle_fullscreen(self, event=None):
         self.is_fullscreen = not self.is_fullscreen
@@ -813,10 +889,10 @@ class ChessGUI:
         settings_win = tk.Toplevel(self.root)
         settings_win.title("Settings, Modes & AI Intelligence")
         settings_win.configure(bg="#262421")
-        settings_win.geometry("400x570")
+        settings_win.geometry("420x620")
 
         tk.Label(settings_win, text=f"AI Self-Evaluation report:", bg="#262421", fg="#81b64c", font=("Segoe UI", 10, "bold")).pack(pady=(10, 2))
-        tk.Label(settings_win, text=f"Est. Elo: {eval_elo} (Max: {max_elo}) | Depth: {self.search_depth}/12", bg="#262421", fg="#C0C0C0", font=("Segoe UI", 9)).pack(pady=2)
+        tk.Label(settings_win, text=f"Est. Elo: {eval_elo} (Max: {max_elo}) | Depth: {self.search_depth}/26", bg="#262421", fg="#C0C0C0", font=("Segoe UI", 9)).pack(pady=2)
 
         tk.Label(settings_win, text="Game Mode:", bg="#262421", fg="white", font=("Segoe UI", 10, "bold")).pack(pady=(6, 2))
         mode_var = tk.StringVar(value=self.game_mode)
@@ -825,12 +901,17 @@ class ChessGUI:
         mode_menu["menu"].config(bg="#363330", fg="white")
         mode_menu.pack(pady=2)
 
-        tk.Label(settings_win, text="Search Depth (2 - 12):", bg="#262421", fg="white", font=("Segoe UI", 10, "bold")).pack(pady=(6, 2))
+        tk.Label(settings_win, text="Search Depth (2 - 26):", bg="#262421", fg="white", font=("Segoe UI", 10, "bold")).pack(pady=(6, 2))
         depth_var = tk.IntVar(value=self.search_depth)
-        depth_menu = tk.OptionMenu(settings_win, depth_var, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+        depth_menu = tk.OptionMenu(settings_win, depth_var, *list(range(2, 27)))
         depth_menu.config(bg="#363330", fg="white", font=("Segoe UI", 10), highlightthickness=0)
         depth_menu["menu"].config(bg="#363330", fg="white")
         depth_menu.pack(pady=2)
+
+        tk.Label(settings_win, text="Max Time per Move (seconds, 0 for infinite):", bg="#262421", fg="white", font=("Segoe UI", 10, "bold")).pack(pady=(6, 2))
+        time_entry = tk.Entry(settings_win, font=("Segoe UI", 10), bg="#363330", fg="white", insertbackground="white")
+        time_entry.insert(0, str(self.search_time))
+        time_entry.pack(pady=2)
 
         tk.Label(settings_win, text="Piece Style:", bg="#262421", fg="white", font=("Segoe UI", 10, "bold")).pack(pady=(6, 2))
         piece_var = tk.StringVar(value=self.current_piece_set)
@@ -848,7 +929,13 @@ class ChessGUI:
 
         def save_settings():
             try:
-                self.search_depth = int(depth_var.get())
+                new_depth = int(depth_var.get())
+                new_time = float(time_entry.get())
+                if new_depth < 1 or new_time < 0:
+                    raise ValueError
+                
+                self.search_depth = new_depth
+                self.search_time = new_time
                 self.game_mode = mode_var.get()
                 self.current_piece_set = piece_var.get()
                 self.current_board_style = board_var.get()
@@ -866,9 +953,9 @@ class ChessGUI:
                 settings_win.destroy()
                 self.draw_board()
                 self.status_label.config(text=self.get_status_text("Settings Updated"))
-                messagebox.showinfo("Settings Saved", f"Settings updated! Search depth set to {self.search_depth}.")
+                messagebox.showinfo("Settings Saved", f"Settings updated! Depth: {self.search_depth}, Max Time: {self.search_time}s.")
             except ValueError:
-                messagebox.showerror("Invalid Input", "Please select a valid depth.")
+                messagebox.showerror("Invalid Input", "Please enter a valid integer for depth and a valid number for max time (>= 0).")
 
         tk.Button(settings_win, text="Save & Apply", command=save_settings, bg="#81b64c", fg="white", font=("Segoe UI", 10, "bold"), relief=tk.FLAT, padx=15, pady=6).pack(pady=12)
 
