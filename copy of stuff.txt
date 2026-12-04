@@ -1,0 +1,62 @@
+token: "token"
+url: "https://lichess.org/"
+
+engine:
+  dir: "./"
+  name: "MyCustomAI"
+  debug: false
+  protocol: "homemade"
+
+abort_time: 30
+fake_think_time: false
+rate_limiting_delay: 0
+move_overhead: 2000
+max_takebacks_accepted: 0
+quit_after_all_games_finish: false
+
+challenge:
+  concurrency: 1
+  games_reserved_for_humans: 0
+  sort_by: "best"
+  preference: "none"
+  accept_bot: true
+  only_bot: false
+  max_increment: 20
+  min_increment: 0
+  max_base: 1800
+  min_base: 0
+  max_days: 14
+  min_days: 1
+  variants:
+    - standard
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+  modes:
+    - casual
+    - rated
+
+greeting:
+  hello: "Hi! I'm {me}. Good luck! Type !help for a list of commands I can respond to."
+  goodbye: "Good game!"
+  hello_spectators: "Hi! I'm {me}. Type !help for a list of commands I can respond to."
+  goodbye_spectators: "Thanks for watching!"
+
+matchmaking:
+  allow_matchmaking: true
+  allow_during_games: true
+  challenge_variant: "standard"
+  challenge_timeout: 5                   # Try every 1 minute
+  challenge_initial_time:
+    - 60
+    - 180
+    - 300
+  challenge_increment:
+    - 0
+    - 2
+  opponent_rating_difference: 1500       # Much wider rating window
+  rating_preference: "none"
+  challenge_mode: "rated"                # Or change to "random" to accept/send both rated and casual
+  challenge_filter: null
+  include_challenge_block_list: false

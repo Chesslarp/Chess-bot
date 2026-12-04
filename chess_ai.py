@@ -12,11 +12,30 @@ import zipfile
 import io
 import sys
 
-# Define base directories and file paths first
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PACK_DIR = os.path.join(BASE_DIR, "chess.com-boards-and-pieces-2.x")
+# Single source of truth: points directly to your main folder for memory and weights
+BASE_DIR = r"C:\Users\dwell\Desktop\Chess bot v2"
+PACK_DIR = os.path.join(BASE_DIR, "lichess-bot", "chess.com-boards-and-pieces-2.x")
 MEMORY_FILE = os.path.join(BASE_DIR, "ai_memory.json")
 NN_FILE = os.path.join(BASE_DIR, "neural_weights.json")
+IMPORTED_ZIPS_FILE = os.path.join(BASE_DIR, "imported_zips.json")
+
+def load_imported_zips():
+    if os.path.exists(IMPORTED_ZIPS_FILE):
+        try:
+            with open(IMPORTED_ZIPS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+    return []
+
+def save_imported_zips(imported_zips):
+    try:
+        with open(IMPORTED_ZIPS_FILE, "w", encoding="utf-8") as f:
+            json.dump(imported_zips, f)
+    except Exception as e:
+        print(f"[Import Save Error] {e}")
 
 def load_memory():
     if os.path.exists(MEMORY_FILE):
@@ -30,10 +49,12 @@ def load_memory():
                         data["moves"] = {}
                     if "zips_imported" not in data:
                         data["zips_imported"] = False
+                    if "imported_zips" not in data:
+                        data["imported_zips"] = []
                     return data
         except Exception:
             pass
-    return {"positions": {}, "moves": {}, "zips_imported": False}
+    return {"positions": {}, "moves": {}, "zips_imported": False, "imported_zips": []}
 
 def save_memory(memory):
     with open(MEMORY_FILE, "w", encoding="utf-8") as f:
@@ -43,48 +64,53 @@ AI_MEMORY = load_memory()
 
 def import_all_zip_games(folder_path="game_zips"):
     global AI_MEMORY
-    
-    # Check if ZIPs were already imported in a previous run to skip permanently
-    if AI_MEMORY.get("zips_imported", False):
-        print("[Import] ZIP games already imported previously. Skipping import to launch instantly.")
-        return
-
     full_folder_path = os.path.join(BASE_DIR, folder_path)
     if not os.path.exists(full_folder_path):
-        print(f"[Import] Warning: Folder '{folder_path}' not found. Skipping ZIP import.")
+        os.makedirs(full_folder_path, exist_ok=True)
+        print(f"[Import] Created '{folder_path}' folder. No ZIP archives found yet.")
+        return
+
+    imported_zips = load_imported_zips()
+    zip_files = [f for f in os.listdir(full_folder_path) if f.endswith(".zip")]
+    new_zips = [f for f in zip_files if f not in imported_zips]
+
+    if not new_zips:
+        print("[Import] No new ZIP archives to import.")
         return
 
     total_imported = 0
-    print("[Import] Processing all games from ZIP archives (this may take a moment for millions of games)...")
-    
-    for filename in os.listdir(full_folder_path):
-        if filename.endswith(".zip"):
-            zip_path = os.path.join(full_folder_path, filename)
-            try:
-                with zipfile.ZipFile(zip_path, 'r') as z:
-                    for file_in_zip in z.namelist():
-                        if file_in_zip.endswith(".pgn"):
-                            print(f"[Import] Reading {file_in_zip} from {filename}...")
-                            with z.open(file_in_zip) as pgn_file:
-                                text_stream = io.TextIOWrapper(pgn_file, encoding='utf-8', errors='ignore')
-                                while True:
-                                    game = chess.pgn.read_game(text_stream)
-                                    if game is None:
-                                        break
-                                    board = game.board()
-                                    for move in game.mainline_moves():
-                                        pos_key = " ".join(board.fen().split()[:4])
-                                        move_key = f"{pos_key}|{move.uci()}"
-                                        AI_MEMORY["moves"][move_key] = AI_MEMORY["moves"].get(move_key, 0) + 5
-                                        board.push(move)
-                                    total_imported += 1
-            except Exception as e:
-                print(f"[Import Error] Could not read {filename}: {e}")
+    print(f"[Import] Processing new games from ZIP archives ({len(new_zips)} new files)...")
 
-    # Mark as imported so future launches skip this step entirely
-    AI_MEMORY["zips_imported"] = True
+    for filename in new_zips:
+        zip_path = os.path.join(full_folder_path, filename)
+        try:
+            with zipfile.ZipFile(zip_path, 'r') as z:
+                for file_in_zip in z.namelist():
+                    if file_in_zip.endswith(".pgn"):
+                        print(f"[Import] Reading {file_in_zip} from {filename}...")
+                        with z.open(file_in_zip) as pgn_file:
+                            text_stream = io.TextIOWrapper(pgn_file, encoding='utf-8', errors='ignore')
+                            while True:
+                                game = chess.pgn.read_game(text_stream)
+                                if game is None:
+                                    break
+                                board = game.board()
+                                for move in game.mainline_moves():
+                                    pos_key = " ".join(board.fen().split()[:4])
+                                    move_key = f"{pos_key}|{move.uci()}"
+                                    AI_MEMORY["moves"][move_key] = AI_MEMORY["moves"].get(move_key, 0) + 5
+                                    AI_MEMORY["positions"][pos_key] = AI_MEMORY["positions"].get(pos_key, 0) + 1
+                                    board.push(move)
+                                total_imported += 1
+            imported_zips.append(filename)
+            save_imported_zips(imported_zips)
+        except Exception as e:
+            print(f"[Import Error] Could not read {filename}: {e}")
+
+    AI_MEMORY["imported_zips"] = imported_zips
+    AI_MEMORY["zips_imported"] = len(imported_zips) > 0
     save_memory(AI_MEMORY)
-    print(f"[Import] Successfully loaded {total_imported} games from all ZIP archives and saved to memory!")
+    print(f"[Import] Successfully loaded {total_imported} games from ZIP archives and saved to memory!")
 
 # Run the ZIP import automatically on startup (will skip if already done)
 import_all_zip_games("game_zips")
@@ -637,7 +663,7 @@ class ChessGUI:
                 except Exception:
                     self.board_bg_image = None
             else:
-                self.board_bg_image = None
+                    self.board_bg_image = None
         else:
             self.board_bg_image = None
 
@@ -1016,48 +1042,51 @@ class ChessGUI:
             
             g += 1
             sim_board = chess.Board()
-            snapshots, moves_count = [], 0
+            game_moves = []
+            moves_count = 0
             
-            while not sim_board.is_game_over() and moves_count < 60:
+            while not sim_board.is_game_over() and moves_count < 60 and getattr(self, "is_training", False):
                 legal = list(sim_board.legal_moves)
                 if not legal:
                     break
                 
-                best_move = legal[0]
-                best_val = -99999 if sim_board.turn == chess.WHITE else 99999
-                
-                sample_moves = random.sample(legal, min(len(legal), 5))
-                for m in sample_moves:
-                    sim_board.push(m)
-                    val = evaluate_board(sim_board, use_nn=True)
-                    sim_board.pop()
-                    
-                    if sim_board.turn == chess.WHITE:
-                        if val > best_val:
-                            best_val = val
-                            best_move = m
+                try:
+                    # Epsilon-greedy exploration (15% chance to play a random legal move to explore new lines)
+                    if random.random() < 0.15:
+                        best_move = random.choice(legal)
                     else:
-                        if val < best_val:
-                            best_val = val
-                            best_move = m
-                            
+                        best_move = get_best_move(sim_board, time_limit=0.1, max_depth=3)
+                        if best_move not in legal:
+                            best_move = random.choice(legal)
+                except Exception:
+                    best_move = random.choice(legal)
+                
+                pos_key = " ".join(sim_board.fen().split()[:4])
+                move_key = f"{pos_key}|{best_move.uci()}"
+                game_moves.append((pos_key, move_key, sim_board.copy()))
+                
                 sim_board.push(best_move)
-                if moves_count >= 2:
-                    snapshots.append(sim_board.copy())
                 moves_count += 1
                 
             res = sim_board.result()
             target = 1.0 if res == "1-0" else (-1.0 if res == "0-1" else 0.0)
-            if target != 0.0:
-                for b_snap in snapshots:
+            
+            for pos_key, move_key, b_snap in game_moves:
+                if target != 0.0:
                     NEURAL_NET.train_on_board(b_snap, target, lr=0.015)
+                AI_MEMORY["positions"][pos_key] = AI_MEMORY["positions"].get(pos_key, 0) + 1
+                win_bonus = 2 if (res == "1-0" and b_snap.turn == chess.WHITE) or (res == "0-1" and b_snap.turn == chess.BLACK) else 1
+                AI_MEMORY["moves"][move_key] = AI_MEMORY["moves"].get(move_key, 0) + win_bonus
+                
             NEURAL_NET.games_trained += 1
             
             if g % 5 == 0:
                 NEURAL_NET.save()
+                save_memory(AI_MEMORY)
                 self.root.after(0, lambda current_g=g: self.status_label.config(text=self.get_status_text(f"Smart Training: Game {current_g}")))
         
         NEURAL_NET.save()
+        save_memory(AI_MEMORY)
         self.is_training = False
         self.root.after(0, lambda: [self.train_btn.config(text="Train", bg="#81b64c"), self.status_label.config(text=self.get_status_text("Training Paused"))])
 
